@@ -1,0 +1,19 @@
+# Runtime state & user preferences
+.state/
+.mpv.pid
+last_video.txt
+gpu.txt
+
+# Local videos & portable mpv binaries
+videos/
+mpv/
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+
+# OS & editor junk
+Thumbs.db
+desktop.ini
+*.log
