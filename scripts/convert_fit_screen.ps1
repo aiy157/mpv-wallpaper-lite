@@ -74,11 +74,24 @@ public class ScreenMetricsHelper {
 
 if ([string]::IsNullOrWhiteSpace($InputVideo)) {
     Add-Type -AssemblyName System.Windows.Forms
-    $dlg = New-Object System.Windows.Forms.OpenFileDialog
-    $dlg.Title = "Select Video to Optimize for Your Screen Resolution"
-    $dlg.Filter = "Video Files (*.mp4;*.mkv;*.webm;*.mov;*.avi)|*.mp4;*.mkv;*.webm;*.mov;*.avi|All Files (*.*)|*.*"
-    if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { exit 0 }
-    $InputVideo = $dlg.FileName
+    $owner = New-Object System.Windows.Forms.Form
+    $owner.TopMost = $true
+    $owner.ShowInTaskbar = $false
+    $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $owner.Location = New-Object System.Drawing.Point(-32000, -32000)
+    $owner.Size = New-Object System.Drawing.Size(1, 1)
+    $owner.Opacity = 0
+    $owner.Show()
+    $owner.Activate()
+    try {
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Title = "Select Video to Optimize for Your Screen Resolution"
+        $dlg.Filter = "Video Files (*.mp4;*.mkv;*.webm;*.mov;*.avi)|*.mp4;*.mkv;*.webm;*.mov;*.avi|All Files (*.*)|*.*"
+        if ($dlg.ShowDialog($owner) -ne [System.Windows.Forms.DialogResult]::OK) { exit 0 }
+        $InputVideo = $dlg.FileName
+    } finally {
+        $owner.Dispose()
+    }
 }
 
 if (-not (Test-Path -LiteralPath $InputVideo)) {

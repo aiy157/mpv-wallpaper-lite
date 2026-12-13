@@ -11,7 +11,8 @@ param(
     [string]$AutoPause = "",
 
     [switch]$Pick,
-    [switch]$Stop
+    [switch]$Stop,
+    [switch]$ForceRestart
 )
 
 $ErrorActionPreference = "Stop"
@@ -27,6 +28,9 @@ $pidFile       = Join-Path $stateDir ".mpv.pid"
 $apPidFile     = Join-Path $stateDir ".autopause.pid"
 $apExePath     = Join-Path $stateDir "autopause.exe"
 $apSrcPath     = Join-Path $scriptDir "autopause.cs"
+$helperDllPath = Join-Path $stateDir "DesktopHelper.dll"
+$helperSrcPath = Join-Path $scriptDir "desktop_helper.cs"
+$gpuCacheFile  = Join-Path $stateDir "gpu_cache.json"
 $lastFile      = Join-Path $stateDir "last_video.txt"
 $gpuFile       = Join-Path $stateDir "gpu.txt"
 $monitorFile   = Join-Path $stateDir "monitor.txt"
@@ -34,16 +38,36 @@ $autoPauseFile = Join-Path $stateDir "autopause.txt"
 $titleTag      = "MPV_WALLPAPER_LITE_HOST"
 $ipcPipeName   = "mpv-wallpaper-lite"
 
+function New-TopMostOwner {
+    Add-Type -AssemblyName System.Windows.Forms
+    $f = New-Object System.Windows.Forms.Form
+    $f.TopMost = $true
+    $f.ShowInTaskbar = $false
+    $f.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow
+    $f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $f.Location = New-Object System.Drawing.Point(-32000, -32000)
+    $f.Size = New-Object System.Drawing.Size(1, 1)
+    $f.Opacity = 0
+    $f.Show()
+    $f.Activate()
+    return $f
+}
+
 function Show-Alert {
     param([string]$Message, [string]$Title = "mpv-wallpaper-lite")
     try {
-        Add-Type -AssemblyName System.Windows.Forms
-        [System.Windows.Forms.MessageBox]::Show(
-            $Message,
-            $Title,
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Warning
-        ) | Out-Null
+        $owner = New-TopMostOwner
+        try {
+            [System.Windows.Forms.MessageBox]::Show(
+                $owner,
+                $Message,
+                $Title,
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Warning
+            ) | Out-Null
+        } finally {
+            $owner.Dispose()
+        }
     } catch {
         Write-Warning $Message
     }
@@ -52,14 +76,119 @@ function Show-Alert {
 function Ask-YesNo {
     param([string]$Message, [string]$Title = "mpv-wallpaper-lite")
     try {
-        Add-Type -AssemblyName System.Windows.Forms
-        $res = [System.Windows.Forms.MessageBox]::Show(
-            $Message,
-            $Title,
-            [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Question
-        )
-        return ($res -eq [System.Windows.Forms.DialogResult]::Yes)
+        $owner = New-TopMostOwner
+        try {
+            $res = [System.Windows.Forms.MessageBox]::Show(
+                $owner,
+                $Message,
+                $Title,
+                [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                [System.Windows.Forms.MessageBoxIcon]::Question
+            )
+            return ($res -eq [System.Windows.Forms.DialogResult]::Yes)
+        } finally {
+            $owner.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}
+
+function Select-VideoDialog {
+    $owner = New-TopMostOwner
+    try {
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Title = "Select Video Wallpaper (MP4 / MKV / WebM)"
+        $dlg.Filter = "Video Files (*.mp4;*.mkv;*.webm;*.mov;*.avi)|*.mp4;*.mkv;*.webm;*.mov;*.avi|All Files (*.*)|*.*"
+        if (Test-Path $lastFile) {
+            $prev = (Get-Content -Path $lastFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($prev -and (Test-Path (Split-Path -Parent $prev.Trim()))) {
+                $dlg.InitialDirectory = Split-Path -Parent $prev.Trim()
+            }
+        }
+        if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+            return $dlg.FileName
+        }
+        return $null
+    } finally {
+        $owner.Dispose()
+    }
+}
+
+function Get-CscPath {
+    $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+    if (Test-Path $csc) { return $csc }
+    $csc32 = "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+    if (Test-Path $csc32) { return $csc32 }
+    return $null
+}
+
+function Ensure-DesktopHelperLoaded {
+    if ("DesktopWallpaperHelper" -as [type]) { return }
+
+    $needsBuild = (-not (Test-Path -LiteralPath $helperDllPath)) -or
+        ((Test-Path -LiteralPath $helperSrcPath) -and
+         ((Get-Item -LiteralPath $helperSrcPath).LastWriteTimeUtc -gt (Get-Item -LiteralPath $helperDllPath).LastWriteTimeUtc))
+
+    if ($needsBuild -and (Test-Path -LiteralPath $helperSrcPath)) {
+        $csc = Get-CscPath
+        if ($csc) {
+            & $csc /nologo /optimize /target:library "/out:$helperDllPath" "$helperSrcPath" | Out-Null
+        }
+    }
+
+    if (Test-Path -LiteralPath $helperDllPath) {
+        Add-Type -Path $helperDllPath
+    } elseif (Test-Path -LiteralPath $helperSrcPath) {
+        Add-Type -Path $helperSrcPath
+    } else {
+        throw "Desktop helper source missing: $helperSrcPath"
+    }
+}
+
+function Ensure-AutoPauseBinary {
+    if (-not (Test-Path -LiteralPath $apSrcPath)) { return $null }
+    $needsBuild = (-not (Test-Path -LiteralPath $apExePath)) -or
+        ((Get-Item -LiteralPath $apSrcPath).LastWriteTimeUtc -gt (Get-Item -LiteralPath $apExePath).LastWriteTimeUtc)
+    if (-not $needsBuild) { return $apExePath }
+
+    $csc = Get-CscPath
+    if (-not $csc) { return $null }
+
+    & $csc /nologo /optimize /target:winexe "/out:$apExePath" "$apSrcPath" | Out-Null
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $apExePath)) {
+        return $apExePath
+    }
+    return $null
+}
+
+function Get-RunningWallpaperPid {
+    if (Test-Path $pidFile) {
+        $savedPid = (Get-Content -Path $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($savedPid -and $savedPid.Trim() -match '^\d+$') {
+            $p = Get-Process -Id ([int]$savedPid.Trim()) -ErrorAction SilentlyContinue
+            if ($p -and $p.ProcessName -eq "mpv") {
+                return $p.Id
+            }
+        }
+    }
+    return $null
+}
+
+function Send-MpvIpcCommand {
+    param([object[]]$CommandArgs)
+    try {
+        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", $ipcPipeName, [System.IO.Pipes.PipeDirection]::Out)
+        try {
+            $pipe.Connect(350)
+            $payload = (@{ command = $CommandArgs } | ConvertTo-Json -Compress) + "`n"
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+            $pipe.Write($bytes, 0, $bytes.Length)
+            $pipe.Flush()
+            return $true
+        } finally {
+            $pipe.Dispose()
+        }
     } catch {
         return $false
     }
@@ -82,27 +211,53 @@ function Stop-WallpaperMpv {
     Stop-AutoPauseWatcher
     $stopped = $false
 
-    if (Test-Path $pidFile) {
-        $savedPid = (Get-Content -Path $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($savedPid -and $savedPid.Trim() -match '^\d+$') {
-            $p = Get-Process -Id ([int]$savedPid.Trim()) -ErrorAction SilentlyContinue
-            if ($p -and $p.ProcessName -eq "mpv") {
-                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-                $stopped = $true
-            }
-        }
-        Remove-Item -Path $pidFile -Force -ErrorAction SilentlyContinue
-    }
-
-    # Fallback: stop any orphaned mpv launched by this wallpaper script (never touches normal mpv windows)
-    $orphans = Get-CimInstance Win32_Process -Filter "Name='mpv.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine -like "*$titleTag*" }
-    foreach ($o in $orphans) {
-        Stop-Process -Id $o.ProcessId -Force -ErrorAction SilentlyContinue
+    $runningPid = Get-RunningWallpaperPid
+    if ($runningPid) {
+        Stop-Process -Id $runningPid -Force -ErrorAction SilentlyContinue
         $stopped = $true
+    }
+    Remove-Item -Path $pidFile -Force -ErrorAction SilentlyContinue
+
+    # Only query WMI if any mpv.exe is still running (avoids ~700ms WMI stall on normal runs)
+    $remainingMpv = @(Get-Process -Name "mpv" -ErrorAction SilentlyContinue)
+    if ($remainingMpv.Count -gt 0) {
+        $orphans = Get-CimInstance Win32_Process -Filter "Name='mpv.exe'" -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.CommandLine -and (
+                    $_.CommandLine -like "*$titleTag*" -or
+                    $_.CommandLine -like "*MPV_WALLPAPER_HOST*"
+                )
+            }
+        foreach ($o in $orphans) {
+            Stop-Process -Id $o.ProcessId -Force -ErrorAction SilentlyContinue
+            $stopped = $true
+        }
     }
 
     return $stopped
+}
+
+function Check-ConflictingWallpaperApps {
+    $conflictNames = @("Lively.Watchdog", "Lively", "wallpaper64", "wallpaper32", "Sucrose.Watchdog", "Sucrose.Launcher")
+    $found = @(Get-Process -Name $conflictNames -ErrorAction SilentlyContinue)
+    if ($found.Count -eq 0) { return }
+
+    $appList = ($found | Select-Object -ExpandProperty ProcessName -Unique) -join ", "
+    $msg = "Another live wallpaper app is currently running ($appList).`n`nIt can cover mpv-wallpaper-lite and make the old wallpaper appear stuck on screen.`n`nClose it now so your new wallpaper shows up?"
+    if (Ask-YesNo $msg) {
+        # Kill watchdogs first so they do not respawn the main app
+        foreach ($name in @("Lively.Watchdog", "Sucrose.Watchdog", "Lively", "Sucrose.Launcher", "wallpaper64", "wallpaper32")) {
+            Get-Process -Name $name -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+        # Also kill any mpv child spawned by Lively / Freely Wallpaper (never kills normal user mpv)
+        $remaining = @(Get-Process -Name "mpv" -ErrorAction SilentlyContinue)
+        if ($remaining.Count -gt 0) {
+            Get-CimInstance Win32_Process -Filter "Name='mpv.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -and ($_.CommandLine -match 'FreelyWallpaper|Lively|Live Wallpapers') } |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        }
+        Start-Sleep -Milliseconds 300
+    }
 }
 
 function Find-MpvExe {
@@ -132,65 +287,41 @@ function Find-MpvExe {
     return $null
 }
 
-function Ensure-AutoPauseBinary {
-    if (-not (Test-Path -LiteralPath $apSrcPath)) { return $null }
-    $needsBuild = (-not (Test-Path -LiteralPath $apExePath)) -or
-        ((Get-Item -LiteralPath $apSrcPath).LastWriteTimeUtc -gt (Get-Item -LiteralPath $apExePath).LastWriteTimeUtc)
-    if (-not $needsBuild) { return $apExePath }
-
-    $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-    if (-not (Test-Path $csc)) {
-        $csc = "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
-    }
-    if (-not (Test-Path $csc)) { return $null }
-
-    & $csc /nologo /optimize /target:winexe "/out:$apExePath" "$apSrcPath" | Out-Null
-    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $apExePath)) {
-        return $apExePath
-    }
-    return $null
-}
-
-function Select-VideoDialog {
-    Add-Type -AssemblyName System.Windows.Forms
-    $dlg = New-Object System.Windows.Forms.OpenFileDialog
-    $dlg.Title = "Select Video Wallpaper (MP4 / MKV / WebM)"
-    $dlg.Filter = "Video Files (*.mp4;*.mkv;*.webm;*.mov;*.avi)|*.mp4;*.mkv;*.webm;*.mov;*.avi|All Files (*.*)|*.*"
-    if (Test-Path $lastFile) {
-        $prev = (Get-Content -Path $lastFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($prev -and (Test-Path (Split-Path -Parent $prev.Trim()))) {
-            $dlg.InitialDirectory = Split-Path -Parent $prev.Trim()
-        }
-    }
-    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        return $dlg.FileName
-    }
-    return $null
-}
-
 function Resolve-GpuAdapter {
     param([string]$Mode)
+
+    # Read cached GPU adapter map first (eliminates ~3000ms WMI query on every launch!)
+    if (Test-Path -LiteralPath $gpuCacheFile) {
+        try {
+            $cache = Get-Content -LiteralPath $gpuCacheFile -Raw | ConvertFrom-Json
+            if ($Mode -eq "dgpu") {
+                if ($cache.dgpu) { return [string]$cache.dgpu }
+                return $null
+            } else {
+                if ($cache.igpu) { return [string]$cache.igpu }
+                return $null
+            }
+        } catch { }
+    }
+
     $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -and $_.Name -notlike "*Basic Display*" -and $_.Name -notlike "*Virtual*" })
 
-    if ($gpus.Count -eq 0) { return $null }
-
-    $discrete = $gpus | Where-Object {
+    $discrete = ($gpus | Where-Object {
         $_.Name -match 'NVIDIA|GeForce|RTX|GTX|Quadro|Radeon RX|Intel.*Arc'
-    } | Select-Object -First 1
+    } | Select-Object -First 1).Name
 
-    $integrated = $gpus | Where-Object {
+    $integrated = ($gpus | Where-Object {
         ($_.Name -match 'Intel.*(UHD|Iris|HD Graphics|Graphics)' -and $_.Name -notmatch 'Arc') -or
         ($_.Name -match 'AMD Radeon\(TM\) Graphics|Radeon Graphics|Vega')
-    } | Select-Object -First 1
+    } | Select-Object -First 1).Name
 
-    if ($Mode -eq "dgpu") {
-        if ($discrete) { return $discrete.Name }
-        return $null
-    } else {
-        if ($integrated) { return $integrated.Name }
-        return $null
-    }
+    try {
+        @{ igpu = $integrated; dgpu = $discrete } | ConvertTo-Json -Compress | Set-Content -LiteralPath $gpuCacheFile -Encoding UTF8
+    } catch { }
+
+    if ($Mode -eq "dgpu") { return $discrete }
+    return $integrated
 }
 
 # Handle -Stop mode
@@ -224,19 +355,11 @@ if (-not (Test-Path -LiteralPath $VideoPath)) {
 $resolvedVideo = (Resolve-Path -LiteralPath $VideoPath).Path
 Set-Content -Path $lastFile -Value $resolvedVideo -Encoding UTF8
 
-# Locate mpv.exe (with 1-click auto-install via winget if missing)
-$mpvExe = Find-MpvExe
-if (-not $mpvExe) {
-    $winget = Get-Command "winget.exe" -ErrorAction SilentlyContinue
-    if ($winget -and (Ask-YesNo "mpv.exe was not found on this PC.`n`nWould you like to install mpv automatically using winget now?`n(Package: shinchiro.mpv)")) {
-        Start-Process -FilePath $winget.Source -ArgumentList "install --exact --id shinchiro.mpv --accept-package-agreements --accept-source-agreements" -Wait
-        $mpvExe = Find-MpvExe
-    }
-    if (-not $mpvExe) {
-        Show-Alert "mpv.exe not found!`n`nPlease run install_mpv.bat or execute:`nwinget install --exact --id shinchiro.mpv"
-        exit 1
-    }
-}
+# Warn & optionally close conflicting live wallpaper apps (e.g. Lively / Freely Wallpaper / Wallpaper Engine)
+Check-ConflictingWallpaperApps
+
+# Track whether hardware/layout config changed (determines if instant IPC hot-swap is possible)
+$configChanged = $ForceRestart.IsPresent
 
 # Normalize GPU preference (igpu / dgpu)
 $normalizedGpu = switch ($Gpu) {
@@ -256,7 +379,9 @@ if (Test-Path $gpuFile) {
 if ($normalizedGpu -eq "toggle") {
     $gpuMode = if ($gpuMode -eq "dgpu") { "igpu" } else { "dgpu" }
     Set-Content -Path $gpuFile -Value $gpuMode -Encoding ASCII
+    $configChanged = $true
 } elseif ($normalizedGpu -in @("igpu", "dgpu")) {
+    if ($normalizedGpu -ne $gpuMode) { $configChanged = $true }
     $gpuMode = $normalizedGpu
     Set-Content -Path $gpuFile -Value $gpuMode -Encoding ASCII
 }
@@ -272,6 +397,7 @@ if (Test-Path $monitorFile) {
 if (-not [string]::IsNullOrWhiteSpace($Monitor)) {
     $mTrim = $Monitor.Trim().ToLower()
     if ($mTrim -eq "all" -or $mTrim -match '^\d+$') {
+        if ($mTrim -ne $monitorSpec) { $configChanged = $true }
         $monitorSpec = $mTrim
         Set-Content -Path $monitorFile -Value $monitorSpec -Encoding ASCII
     }
@@ -286,9 +412,38 @@ if (Test-Path $autoPauseFile) {
 if ($AutoPause -eq "toggle") {
     $autoPauseEnabled = -not $autoPauseEnabled
     Set-Content -Path $autoPauseFile -Value $(if ($autoPauseEnabled) { "on" } else { "off" }) -Encoding ASCII
+    $configChanged = $true
 } elseif ($AutoPause -in @("on", "off")) {
-    $autoPauseEnabled = ($AutoPause -eq "on")
+    $newAp = ($AutoPause -eq "on")
+    if ($newAp -ne $autoPauseEnabled) { $configChanged = $true }
+    $autoPauseEnabled = $newAp
     Set-Content -Path $autoPauseFile -Value $AutoPause -Encoding ASCII
+}
+
+# Fast path: if our mpv is already running with the same settings, hot-swap video in ~50ms via IPC!
+if (-not $configChanged) {
+    $existingPid = Get-RunningWallpaperPid
+    if ($existingPid) {
+        if (Send-MpvIpcCommand @("loadfile", $resolvedVideo, "replace")) {
+            Send-MpvIpcCommand @("set_property", "pause", $false) | Out-Null
+            Write-Host "Switched wallpaper instantly via IPC: $resolvedVideo" -ForegroundColor Green
+            exit 0
+        }
+    }
+}
+
+# Locate mpv.exe (with 1-click auto-install via winget if missing)
+$mpvExe = Find-MpvExe
+if (-not $mpvExe) {
+    $winget = Get-Command "winget.exe" -ErrorAction SilentlyContinue
+    if ($winget -and (Ask-YesNo "mpv.exe was not found on this PC.`n`nWould you like to install mpv automatically using winget now?`n(Package: shinchiro.mpv)")) {
+        Start-Process -FilePath $winget.Source -ArgumentList "install --exact --id shinchiro.mpv --accept-package-agreements --accept-source-agreements" -Wait
+        $mpvExe = Find-MpvExe
+    }
+    if (-not $mpvExe) {
+        Show-Alert "mpv.exe not found!`n`nPlease run install_mpv.bat or execute:`nwinget install --exact --id shinchiro.mpv"
+        exit 1
+    }
 }
 
 $adapterName = Resolve-GpuAdapter -Mode $gpuMode
@@ -300,7 +455,7 @@ Write-Host "Auto-Pause     : $(if ($autoPauseEnabled) { 'ON (pauses on fullscree
 # Stop previous wallpaper instance so videos never stack
 Stop-WallpaperMpv | Out-Null
 
-# 1. Launch mpv with GPU hardware decode and minimal RAM buffers
+# 1. Launch mpv with GPU hardware decode, IPC pipe (0 MB extra RAM), and minimal buffers
 $mpvArgs = @(
     "--hwdec=d3d11va"
     "--vo=gpu"
@@ -309,10 +464,8 @@ $mpvArgs = @(
 if ($adapterName) {
     $mpvArgs += "--d3d11-adapter=`"$adapterName`""
 }
-if ($autoPauseEnabled) {
-    $mpvArgs += "--input-ipc-server=\\.\pipe\$ipcPipeName"
-}
 $mpvArgs += @(
+    "--input-ipc-server=\\.\pipe\$ipcPipeName"
     "--loop-file=inf"
     "--no-audio"
     "--no-config"
@@ -342,10 +495,12 @@ $mpvArgs += @(
 $proc = Start-Process -FilePath $mpvExe -ArgumentList $mpvArgs -PassThru
 Set-Content -Path $pidFile -Value $proc.Id -Encoding ASCII
 
-# Wait until mpv creates its video window (up to ~6 seconds)
+# Pre-load pre-compiled DesktopHelper.dll while mpv initializes its window (parallelized!)
+Ensure-DesktopHelperLoaded
+
+# Wait until mpv creates its video window (poll fast every 40ms, up to ~6 seconds)
 $mpvHwnd = [IntPtr]::Zero
-for ($i = 0; $i -lt 60; $i++) {
-    Start-Sleep -Milliseconds 100
+for ($i = 0; $i -lt 150; $i++) {
     if ($proc.HasExited) {
         Show-Alert "mpv exited unexpectedly. Verify the video file is valid."
         Remove-Item -Path $pidFile -Force -ErrorAction SilentlyContinue
@@ -356,6 +511,7 @@ for ($i = 0; $i -lt 60; $i++) {
         $mpvHwnd = $proc.MainWindowHandle
         break
     }
+    Start-Sleep -Milliseconds 40
 }
 
 if ($mpvHwnd -eq [IntPtr]::Zero) {
@@ -364,222 +520,7 @@ if ($mpvHwnd -eq [IntPtr]::Zero) {
     exit 1
 }
 
-# 2. Embed mpv behind Desktop icons (supports Win 10/11 23H2, Win 11 24H2+, and Multi-Monitor)
-Add-Type -TypeDefinition @"
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-
-public class DesktopWallpaperHelper {
-    public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
-    public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr FindWindowEx(IntPtr parentHandle, IntPtr childAfter, string className, string windowTitle);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
-
-    [DllImport("user32.dll")]
-    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
-
-    [DllImport("user32.dll", CharSet = CharSet.Auto)]
-    public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
-
-    [DllImport("user32.dll")]
-    public static extern int GetSystemMetrics(int nIndex);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr SetParent(IntPtr hWndChild, IntPtr hWndNewParent);
-
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")]
-    public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
-
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr")]
-    public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-
-    [DllImport("user32.dll")]
-    public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-
-    [DllImport("user32.dll")]
-    public static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
-
-    [DllImport("user32.dll")]
-    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct RECT { public int Left, Top, Right, Bottom; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct MONITORINFO {
-        public int cbSize;
-        public RECT rcMonitor;
-        public RECT rcWork;
-        public uint dwFlags;
-    }
-
-    public class AttachResult {
-        public bool Ok;
-        public int ScreenLeft, ScreenTop, ScreenRight, ScreenBottom;
-    }
-
-    class MonRect {
-        public RECT R;
-        public bool Primary;
-    }
-
-    const int GWL_STYLE = -16;
-    const int GWL_EXSTYLE = -20;
-    const long WS_CHILD = 0x40000000L;
-    const long WS_POPUP = 0x80000000L;
-    const long WS_CAPTION = 0x00C00000L;
-    const long WS_THICKFRAME = 0x00040000L;
-    const long WS_EX_TOOLWINDOW = 0x00000080L;
-    const long WS_EX_APPWINDOW = 0x00040000L;
-    const long WS_EX_LAYERED = 0x00080000L;
-    const long WS_EX_NOREDIRECTIONBITMAP = 0x00200000L;
-    const long WS_EX_NOACTIVATE = 0x08000000L;
-    const uint LWA_ALPHA = 0x02;
-    const uint SWP_NOSIZE = 0x0001;
-    const uint SWP_NOMOVE = 0x0002;
-    const uint SWP_NOACTIVATE = 0x0010;
-    const uint SWP_FRAMECHANGED = 0x0020;
-    const uint SWP_SHOWWINDOW = 0x0040;
-
-    static List<MonRect> GetSortedMonitors() {
-        var list = new List<MonRect>();
-        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hMon, IntPtr hdc, ref RECT r, IntPtr data) => {
-            var mi = new MONITORINFO();
-            mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
-            if (GetMonitorInfo(hMon, ref mi)) {
-                list.Add(new MonRect { R = mi.rcMonitor, Primary = (mi.dwFlags & 1) != 0 });
-            }
-            return true;
-        }, IntPtr.Zero);
-        list.Sort((a, b) => {
-            if (a.Primary != b.Primary) return a.Primary ? -1 : 1;
-            int cmp = a.R.Left.CompareTo(b.R.Left);
-            return cmp != 0 ? cmp : a.R.Top.CompareTo(b.R.Top);
-        });
-        return list;
-    }
-
-    static void ResolvePlacement(IntPtr parentHwnd, string monitorSpec, out int relX, out int relY, out int width, out int height, out RECT screenBounds) {
-        RECT parentRect;
-        GetClientRect(parentHwnd, out parentRect);
-        int virtX = GetSystemMetrics(76); // SM_XVIRTUALSCREEN
-        int virtY = GetSystemMetrics(77); // SM_YVIRTUALSCREEN
-        int virtW = GetSystemMetrics(78); // SM_CXVIRTUALSCREEN
-        int virtH = GetSystemMetrics(79); // SM_CYVIRTUALSCREEN
-
-        if (string.Equals(monitorSpec, "all", StringComparison.OrdinalIgnoreCase)) {
-            relX = 0;
-            relY = 0;
-            width = parentRect.Right - parentRect.Left;
-            height = parentRect.Bottom - parentRect.Top;
-            screenBounds = new RECT { Left = virtX, Top = virtY, Right = virtX + virtW, Bottom = virtY + virtH };
-            return;
-        }
-
-        var monitors = GetSortedMonitors();
-        int idx = 1;
-        int.TryParse(monitorSpec, out idx);
-        if (idx < 1 || idx > monitors.Count) idx = 1;
-
-        if (monitors.Count > 0) {
-            RECT m = monitors[idx - 1].R;
-            relX = m.Left - virtX;
-            relY = m.Top - virtY;
-            width = m.Right - m.Left;
-            height = m.Bottom - m.Top;
-            screenBounds = m;
-        } else {
-            relX = 0;
-            relY = 0;
-            width = parentRect.Right - parentRect.Left;
-            height = parentRect.Bottom - parentRect.Top;
-            screenBounds = new RECT { Left = 0, Top = 0, Right = width, Bottom = height };
-        }
-    }
-
-    public static AttachResult Attach(IntPtr mpvHwnd, string monitorSpec) {
-        var res = new AttachResult { Ok = false };
-        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
-
-        IntPtr progman = FindWindow("Progman", null);
-        if (progman == IntPtr.Zero) return res;
-
-        IntPtr msgRes;
-        SendMessageTimeout(progman, 0x052C, new IntPtr(0xD), new IntPtr(0x1), 0x0, 1000, out msgRes);
-
-        long progmanEx = GetWindowLongPtr(progman, GWL_EXSTYLE).ToInt64();
-        IntPtr defViewInProgman = FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
-        IntPtr childWorkerW = FindWindowEx(progman, IntPtr.Zero, "WorkerW", null);
-        bool isRaisedDesktop = ((progmanEx & WS_EX_NOREDIRECTIONBITMAP) != 0) && (defViewInProgman != IntPtr.Zero);
-
-        long style = GetWindowLongPtr(mpvHwnd, GWL_STYLE).ToInt64();
-        style &= ~(WS_CAPTION | WS_THICKFRAME | WS_POPUP);
-        style |= WS_CHILD;
-        SetWindowLongPtr(mpvHwnd, GWL_STYLE, new IntPtr(style));
-
-        long exStyle = GetWindowLongPtr(mpvHwnd, GWL_EXSTYLE).ToInt64();
-        exStyle &= ~WS_EX_APPWINDOW;
-        exStyle |= (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
-
-        int relX, relY, w, h;
-        RECT bounds;
-
-        if (isRaisedDesktop) {
-            // Windows 11 24H2+ (Progman -> SHELLDLL_DefView -> mpv -> WorkerW)
-            exStyle |= WS_EX_LAYERED;
-            SetWindowLongPtr(mpvHwnd, GWL_EXSTYLE, new IntPtr(exStyle));
-            SetLayeredWindowAttributes(mpvHwnd, 0, 255, LWA_ALPHA);
-
-            SetParent(mpvHwnd, progman);
-            ResolvePlacement(progman, monitorSpec, out relX, out relY, out w, out h, out bounds);
-            SetWindowPos(mpvHwnd, defViewInProgman, relX, relY, w, h, SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-
-            if (childWorkerW != IntPtr.Zero) {
-                SetWindowPos(childWorkerW, mpvHwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-        } else {
-            // Legacy Windows 10 / Windows 11 <= 23H2
-            IntPtr workerw = IntPtr.Zero;
-            EnumWindows((top, _) => {
-                IntPtr p = FindWindowEx(top, IntPtr.Zero, "SHELLDLL_DefView", null);
-                if (p != IntPtr.Zero) {
-                    workerw = FindWindowEx(IntPtr.Zero, top, "WorkerW", null);
-                }
-                return true;
-            }, IntPtr.Zero);
-
-            IntPtr targetParent = (workerw != IntPtr.Zero) ? workerw : progman;
-            SetWindowLongPtr(mpvHwnd, GWL_EXSTYLE, new IntPtr(exStyle));
-            SetParent(mpvHwnd, targetParent);
-
-            ResolvePlacement(targetParent, monitorSpec, out relX, out relY, out w, out h, out bounds);
-            SetWindowPos(mpvHwnd, IntPtr.Zero, relX, relY, w, h, SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        }
-
-        res.Ok = true;
-        res.ScreenLeft   = bounds.Left;
-        res.ScreenTop    = bounds.Top;
-        res.ScreenRight  = bounds.Right;
-        res.ScreenBottom = bounds.Bottom;
-        return res;
-    }
-}
-"@
-
+# 2. Embed mpv behind Desktop icons (Win 10/11 23H2, Win 11 24H2+, and Multi-Monitor)
 $attachRes = [DesktopWallpaperHelper]::Attach($mpvHwnd, $monitorSpec)
 if (-not $attachRes.Ok) {
     Stop-WallpaperMpv | Out-Null

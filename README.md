@@ -18,6 +18,8 @@ Most live wallpaper apps bundle Chromium/Electron/WebView2 or allocate huge unco
 ## Features
 
 - **Windows 11 24H2 / 25H2+ Ready:** Automatically detects the new Raised Desktop compositor (`Progman` with `WS_EX_NOREDIRECTIONBITMAP` + `WS_EX_LAYERED` child Z-order) and falls back cleanly to legacy `WorkerW` on Windows 10 / Windows 11 ≤ 23H2.
+- **Instant Launch & ~0.2s Video Hot-Swap:** Pre-compiles its Win32 helper once (`.state/DesktopHelper.dll`, ~90 ms warm load) and caches GPU adapter info (eliminating slow WMI queries). Switching videos via `choose_video.bat` or drag-and-drop hot-swaps over `mpv`'s named pipe IPC in **~200 ms** with zero flicker.
+- **Conflict Detector:** Automatically detects running wallpaper apps (Lively / Freely Wallpaper / Wallpaper Engine / Sucrose) that would cover the desktop and offers to close them cleanly in 1 click.
 - **Tuned for Ultra-Low RAM:** Strips Lua scripts/OSC, minimizes hardware decode surface pools (`--hwdec-extra-frames=0`), uses 8-bit FBOs (`--fbo-format=rgba8`), dumb GPU mode (`--gpu-dumb-mode=yes`), and tiny demuxer buffers (`2M`).
 - **Auto-Fit Screen Converter (No FFmpeg Needed):** Detects your monitor's true physical resolution (DPI-aware) and converts oversized 4K loops into crisp, audio-free Lanczos H.264 (`CRF 16`) MP4s matching your display — cutting RAM dramatically with zero visible quality loss.
 - **Optional Ultra-Light Auto-Pause (`~10 MB`, `0% CPU`):** Built-in native C# watcher pauses `mpv` via its named pipe IPC whenever a fullscreen game or maximized app covers the wallpaper monitor, and resumes when you return to the desktop.
