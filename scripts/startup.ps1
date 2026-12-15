@@ -16,7 +16,7 @@ if ($Action -eq "install") {
     $shell = New-Object -ComObject WScript.Shell
     $sc = $shell.CreateShortcut($shortcutPath)
     $sc.TargetPath = "powershell.exe"
-    $sc.Arguments = "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$wallpaperPs`""
+    $sc.Arguments = "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$wallpaperPs`" -StartupDelay 3"
     $sc.WorkingDirectory = $rootDir
     $sc.WindowStyle = 7
     $sc.Description = "Start mpv-wallpaper-lite on Windows login"

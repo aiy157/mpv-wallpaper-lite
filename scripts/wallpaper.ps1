@@ -12,10 +12,16 @@ param(
 
     [switch]$Pick,
     [switch]$Stop,
-    [switch]$ForceRestart
+    [switch]$ForceRestart,
+    [switch]$NoPoster,
+    [int]$StartupDelay = 0
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($StartupDelay -gt 0) {
+    Start-Sleep -Seconds $StartupDelay
+}
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $rootDir   = Split-Path -Parent $scriptDir
@@ -30,8 +36,10 @@ $apExePath     = Join-Path $stateDir "autopause.exe"
 $apSrcPath     = Join-Path $scriptDir "autopause.cs"
 $helperDllPath = Join-Path $stateDir "DesktopHelper.dll"
 $helperSrcPath = Join-Path $scriptDir "desktop_helper.cs"
-$gpuCacheFile  = Join-Path $stateDir "gpu_cache.json"
-$lastFile      = Join-Path $stateDir "last_video.txt"
+$gpuCacheFile     = Join-Path $stateDir "gpu_cache.json"
+$posterPath       = Join-Path $stateDir "poster.jpg"
+$posterSourceFile = Join-Path $stateDir "poster_source.txt"
+$lastFile         = Join-Path $stateDir "last_video.txt"
 $gpuFile       = Join-Path $stateDir "gpu.txt"
 $monitorFile   = Join-Path $stateDir "monitor.txt"
 $autoPauseFile = Join-Path $stateDir "autopause.txt"
@@ -324,6 +332,37 @@ function Resolve-GpuAdapter {
     return $integrated
 }
 
+function Test-PosterNeedsUpdate {
+    param([string]$Video)
+    if ($NoPoster) { return $false }
+    if (-not (Test-Path -LiteralPath $posterPath)) { return $true }
+    if (-not (Test-Path -LiteralPath $posterSourceFile)) { return $true }
+    $prev = (Get-Content -LiteralPath $posterSourceFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+    return (-not $prev) -or ($prev.Trim() -ne $Video)
+}
+
+function Update-StaticPosterWallpaper {
+    param([string]$MpvPath, [string]$Video)
+    if ($NoPoster) { return }
+    try {
+        $tmpDir = Join-Path $stateDir "poster_tmp"
+        if (Test-Path -LiteralPath $tmpDir) {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        & $MpvPath --no-config --no-audio --no-terminal --frames=1 --vo=image --vo-image-format=jpg --vo-image-jpeg-quality=92 "--vo-image-outdir=$tmpDir" "$Video" 2>&1 | Out-Null
+        $frame = Get-ChildItem -LiteralPath $tmpDir -Filter "*.jpg" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($frame) {
+            Copy-Item -LiteralPath $frame.FullName -Destination $posterPath -Force
+            Ensure-DesktopHelperLoaded
+            [DesktopWallpaperHelper]::SetStaticWallpaper($posterPath) | Out-Null
+            Set-Content -LiteralPath $posterSourceFile -Value $Video -Encoding UTF8
+            Start-Sleep -Milliseconds 150
+        }
+        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    } catch { }
+}
+
 # Handle -Stop mode
 if ($Stop) {
     Stop-WallpaperMpv | Out-Null
@@ -420,8 +459,10 @@ if ($AutoPause -eq "toggle") {
     Set-Content -Path $autoPauseFile -Value $AutoPause -Encoding ASCII
 }
 
-# Fast path: if our mpv is already running with the same settings, hot-swap video in ~50ms via IPC!
-if (-not $configChanged) {
+$posterNeedsUpdate = Test-PosterNeedsUpdate -Video $resolvedVideo
+
+# Fast path: if our mpv is already running with the same settings & poster is up to date, hot-swap in ~50ms!
+if ((-not $configChanged) -and (-not $posterNeedsUpdate)) {
     $existingPid = Get-RunningWallpaperPid
     if ($existingPid) {
         if (Send-MpvIpcCommand @("loadfile", $resolvedVideo, "replace")) {
@@ -444,6 +485,11 @@ if (-not $mpvExe) {
         Show-Alert "mpv.exe not found!`n`nPlease run install_mpv.bat or execute:`nwinget install --exact --id shinchiro.mpv"
         exit 1
     }
+}
+
+# Update Windows static fallback wallpaper to frame #1 once whenever a new video is chosen
+if ($posterNeedsUpdate) {
+    Update-StaticPosterWallpaper -MpvPath $mpvExe -Video $resolvedVideo
 }
 
 $adapterName = Resolve-GpuAdapter -Mode $gpuMode

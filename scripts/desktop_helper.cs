@@ -48,6 +48,14 @@ public class DesktopWallpaperHelper {
     [DllImport("user32.dll")]
     public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, string pvParam, uint fWinIni);
+
+    public static bool SetStaticWallpaper(string imagePath) {
+        // SPI_SETDESKWALLPAPER = 0x0014, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE = 0x03
+        return SystemParametersInfo(0x0014, 0, imagePath, 0x03);
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
 
@@ -147,7 +155,13 @@ public class DesktopWallpaperHelper {
         var res = new AttachResult { Ok = false };
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
 
-        IntPtr progman = FindWindow("Progman", null);
+        // On Windows cold boot, Explorer/Progman can take a few seconds to finish initializing.
+        IntPtr progman = IntPtr.Zero;
+        for (int attempt = 0; attempt < 40; attempt++) {
+            progman = FindWindow("Progman", null);
+            if (progman != IntPtr.Zero) break;
+            System.Threading.Thread.Sleep(250);
+        }
         if (progman == IntPtr.Zero) return res;
 
         IntPtr msgRes;
